@@ -189,65 +189,65 @@ class FFmpegService {
       const mp3Data = new Uint8Array(await mp3File.arrayBuffer())
       await this.ffmpeg.writeFile('audio.mp3', mp3Data)
 
-      // Step 1: Process each clip (loop, mute, scale)
+      // Step 1: Process each clip (loop, mute, scale).
+      // Encode each unique source once; tiling the same 10s clip along a
+      // 6-minute song must not re-encode or reverse it on every placement.
       if (onStatusUpdate) onStatusUpdate('Processing video clips...')
+      const encodedSources = new Set()
       for (let i = 0; i < clips.length; i++) {
         const clip = clips[i]
         if (!clip || !clip.source) continue
 
         const segmentDuration = clip.end - clip.start
-        const sourceClipName = `source_clip_${i}.mp4`;
-        const processedClipName = `processed_clip_${i}.mp4`;
-        const reversedClipName = `processed_clip_${i}_rev.mp4`;
-        const loopListName = `looplist_${i}.txt`;
-        const tempClipName = `temp_${i}.mp4`;
-
         const usePingPong =
           clip.loopMode === 'ping-pong' &&
           Number(clip.source.duration) < PING_PONG_MAX_SOURCE_SECONDS
+        const cacheKey = `${clip.sourceId || i}_${usePingPong ? 'pp' : 'rep'}`
+        const sourceClipName = `source_${cacheKey}.mp4`
+        const processedClipName = `processed_${cacheKey}.mp4`
+        const reversedClipName = `processed_${cacheKey}_rev.mp4`
+        const loopListName = `looplist_${i}.txt`
+        const tempClipName = `temp_${i}.mp4`
 
-        filesToClean.add(sourceClipName).add(processedClipName).add(loopListName).add(tempClipName);
-        if (usePingPong) filesToClean.add(reversedClipName);
+        filesToClean.add(sourceClipName).add(processedClipName).add(loopListName).add(tempClipName)
+        if (usePingPong) filesToClean.add(reversedClipName)
 
         try {
-          // Write original clip to filesystem
-          const clipData = new Uint8Array(await clip.source.file.arrayBuffer())
-          await this.ffmpeg.writeFile(sourceClipName, clipData)
+          if (!encodedSources.has(cacheKey)) {
+            const clipData = new Uint8Array(await clip.source.file.arrayBuffer())
+            await this.ffmpeg.writeFile(sourceClipName, clipData)
 
-          // 1. Pre-process: Scale and mute the *short* source clip.
-          if (onStatusUpdate) onStatusUpdate(`Pre-processing ${clipLabel(clip, i)}...`)
-          await this.ffmpeg.exec([
-            ...inputThreadArgs(),
-            '-i', sourceClipName,
-            '-an',
-            '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-            ...H264_ENCODE,
-            ...outputThreadArgs(),
-            processedClipName
-          ])
+            if (onStatusUpdate) onStatusUpdate(`Pre-processing ${clipLabel(clip, i)}...`)
+            await this.ffmpeg.exec([
+              ...inputThreadArgs(),
+              '-i', sourceClipName,
+              '-an',
+              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+              ...H264_ENCODE,
+              ...outputThreadArgs(),
+              processedClipName
+            ])
+            await this.deleteFile(sourceClipName)
 
-          // Source is no longer needed after the scaled/muted copy exists
-          await this.deleteFile(sourceClipName)
-
-          // 1b. Create reversed clip if needed for ping-pong (skipped for sources 15s+)
-          if (usePingPong) {
-            if (onStatusUpdate) onStatusUpdate(`Creating reverse loop for ${clipLabel(clip, i)}...`)
-            try {
-              await this.ffmpeg.exec([
-                ...inputThreadArgs(),
-                '-i', processedClipName,
-                '-vf', 'reverse',
-                '-an',
-                ...H264_ENCODE,
-                ...outputThreadArgs(),
-                reversedClipName
-              ])
-            } catch (error) {
-              throw clipFailureError(clip, i, error, 'reverse')
+            if (usePingPong) {
+              if (onStatusUpdate) onStatusUpdate(`Creating reverse loop for ${clipLabel(clip, i)}...`)
+              try {
+                await this.ffmpeg.exec([
+                  ...inputThreadArgs(),
+                  '-i', processedClipName,
+                  '-vf', 'reverse',
+                  '-an',
+                  ...H264_ENCODE,
+                  ...outputThreadArgs(),
+                  reversedClipName
+                ])
+              } catch (error) {
+                throw clipFailureError(clip, i, error, 'reverse')
+              }
             }
+            encodedSources.add(cacheKey)
           }
 
-          // 2. Loop: Use the pre-processed clip (and optionally its reverse) with the efficient concat demuxer.
           if (onStatusUpdate) onStatusUpdate(`Looping ${clipLabel(clip, i)}...`)
           const clipDuration = clip.source.duration
           const loopCount = Math.max(1, Math.ceil(segmentDuration / clipDuration))
@@ -261,7 +261,6 @@ class FFmpegService {
           }
           await this.ffmpeg.writeFile(loopListName, new TextEncoder().encode(loopListContent))
 
-          // 3. Final Segment: Create the final segment by stream-copying and trimming.
           await this.ffmpeg.exec([
             '-f', 'concat',
             '-safe', '0',
@@ -270,9 +269,7 @@ class FFmpegService {
             '-c', 'copy',
             tempClipName
           ])
-
-          // Keep only the trimmed segment; drop per-clip intermediates to free MEMFS
-          await this.deleteFiles([processedClipName, reversedClipName, loopListName])
+          await this.deleteFile(loopListName)
         } catch (error) {
           if (error?.message?.includes('Turn off Ping-Pong Loop') || error?.message?.startsWith('Failed processing') || error?.message?.startsWith('Ran out of memory processing')) {
             throw error
@@ -281,7 +278,16 @@ class FFmpegService {
         }
       }
 
-      // Step 2: Concat incrementally so MEMFS never holds every segment plus the stitch
+      await this.deleteFiles(
+        [...encodedSources].flatMap((key) => [
+          `source_${key}.mp4`,
+          `processed_${key}.mp4`,
+          `processed_${key}_rev.mp4`,
+        ])
+      )
+
+      // One concat of the trimmed segments. Pairwise stitching recopied the
+      // growing video on every clip and peaked at ~2× the final file in MEMFS.
       if (onStatusUpdate) onStatusUpdate('Stitching clips together...')
       const tempClips = []
       for (let i = 0; i < clips.length; i++) {
@@ -291,27 +297,20 @@ class FFmpegService {
         throw new Error('No valid video clips to stitch')
       }
 
-      let currentStitch = tempClips[0]
-      for (let i = 1; i < tempClips.length; i++) {
-        if (onStatusUpdate) onStatusUpdate(`Stitching clips together (${i + 1}/${tempClips.length})...`)
-        const outName = i === tempClips.length - 1 ? 'stitched.mp4' : `stitch_partial_${i}.mp4`
-        filesToClean.add(outName)
-        const listContent = `file '${currentStitch}'\nfile '${tempClips[i]}'\n`
+      if (tempClips.length === 1) {
+        await this.ffmpeg.exec(['-i', tempClips[0], '-c', 'copy', 'stitched.mp4'])
+        await this.deleteFile(tempClips[0])
+      } else {
+        const listContent = tempClips.map((name) => `file '${name}'\n`).join('')
         await this.ffmpeg.writeFile('filelist.txt', new TextEncoder().encode(listContent))
         await this.ffmpeg.exec([
           '-f', 'concat',
           '-safe', '0',
           '-i', 'filelist.txt',
           '-c', 'copy',
-          outName
+          'stitched.mp4'
         ])
-        await this.deleteFiles([currentStitch, tempClips[i]])
-        currentStitch = outName
-      }
-
-      if (currentStitch !== 'stitched.mp4') {
-        await this.ffmpeg.exec(['-i', currentStitch, '-c', 'copy', 'stitched.mp4'])
-        await this.deleteFile(currentStitch)
+        await this.deleteFiles(tempClips)
       }
 
       // Step 3: Mux with MP3 audio

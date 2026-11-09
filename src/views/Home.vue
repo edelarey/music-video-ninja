@@ -23,7 +23,9 @@
           <li><strong>Drag regions:</strong> Reposition video clips along the timeline.</li>
           <li><strong>Resize regions:</strong> Adjust clip duration by dragging edges.</li>
           <li><strong>Select & Delete:</strong> Click a clip to select it, then press the 'Delete' key to remove it.</li>
-          <li>Video clips will automatically loop to fill their assigned timeline section.</li>
+          <li>Video clips loop to fill their assigned timeline section.</li>
+          <li><strong>Correct spacing:</strong> After placing and stretching clips on the music, click this to close gaps and overlaps. Stretched lengths stay as close as possible; empty space is filled by growing into it. Render does the same automatically.</li>
+          <li><strong>Fill song with clips:</strong> Tile every uploaded clip along the waveform with no overlaps when you do not want to place them by hand.</li>
           <li>Final video length will match the MP3 duration exactly.</li>
         </ul>
       </div>

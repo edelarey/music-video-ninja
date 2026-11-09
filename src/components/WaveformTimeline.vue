@@ -61,8 +61,32 @@
         <p>Duration: {{ formatDuration(store.mp3Duration) }}</p>
         <p v-if="store.clips.length > 0">
           Clips on Timeline: {{ store.clips.length }} |
-          Timeline Coverage: {{ formatDuration(store.totalClipsDuration) }}
+          Coverage: {{ formatDuration(store.timelineSpan) }} / {{ formatDuration(store.mp3Duration) }}
+          <span v-if="store.clipsOverlapDuration > 0.5">
+            · overlaps {{ formatDuration(store.clipsOverlapDuration) }}
+          </span>
         </p>
+        <div class="timeline-actions">
+          <button
+            v-if="store.clips.length > 0"
+            type="button"
+            class="spacing-btn"
+            :title="store.spacingNeedsCorrection
+              ? 'Close gaps and overlaps. Stretched clips keep their length.'
+              : 'Timeline is already packed. Click anyway if you have tweaked clips.'"
+            @click="correctSpacing"
+          >
+            Correct spacing
+          </button>
+          <button
+            v-if="store.videoSources.length > 0"
+            type="button"
+            class="fill-btn"
+            @click="fillTimeline"
+          >
+            Fill song with clips
+          </button>
+        </div>
       </div>
 
       <div v-if="selectedClip?.source" class="selected-clip-details">
@@ -166,6 +190,10 @@ const initWavesurfer = () => {
 
   wavesurfer.on('ready', () => {
     URL.revokeObjectURL(url)
+    const decoded = wavesurfer?.getDuration()
+    if (store.mp3File && Number.isFinite(decoded) && decoded > 0) {
+      store.setMP3(store.mp3File, decoded)
+    }
     updateRegions()
     wavesurfer?.setVolume(volume.value / 100)
   })
@@ -276,9 +304,23 @@ const updateRegions = () => {
 }
 
 const formatDuration = (seconds: number): string => {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
+  const total = Math.max(0, Math.round(Number(seconds) || 0))
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
   return `${mins}:${secs.toString().padStart(2, '0')}`
+}
+
+const fillTimeline = () => {
+  if (store.videoSources.length === 0 || !store.mp3Duration) return
+  if (store.clips.length > 0) {
+    const ok = confirm('Replace the clips on the timeline by tiling every source to fill the song, with no overlaps?')
+    if (!ok) return
+  }
+  store.tileSourcesOnTimeline()
+}
+
+const correctSpacing = () => {
+  store.correctClipSpacing()
 }
 
 const handleDragOver = () => {
@@ -291,16 +333,22 @@ const handleDragLeave = () => {
 
 const handleDrop = (event: DragEvent) => {
   isDragOver.value = false
-  if (!event.dataTransfer || !wavesurfer) return
+  if (!event.dataTransfer || !wavesurfer || !waveformRef.value) return
 
   const sourceId = event.dataTransfer.getData('text/plain')
   const source = store.videoSources.find(s => s.sourceId === sourceId)
   if (!source) return
 
-  const dropTime = wavesurfer.getDuration() * (event.offsetX / (waveformRef.value?.clientWidth || 1))
-  const newEnd = Math.min(dropTime + source.duration, store.mp3Duration)
-  
-  store.addClip(sourceId, dropTime, newEnd)
+  const duration = Math.min(
+    wavesurfer.getDuration() || store.mp3Duration,
+    store.mp3Duration || wavesurfer.getDuration()
+  )
+  if (!Number.isFinite(duration) || duration <= 0) return
+
+  const rect = waveformRef.value.getBoundingClientRect()
+  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+  const dropTime = duration * ratio
+  store.addClip(sourceId, dropTime, dropTime + source.duration)
 }
 
 // Watch for MP3 file changes
@@ -522,6 +570,41 @@ onBeforeUnmount(() => {
   color: #666;
 }
 
+.timeline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.spacing-btn,
+.fill-btn {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.fill-btn {
+  color: #fff;
+  background: #646cff;
+  border: none;
+}
+
+.fill-btn:hover {
+  background: #535bf2;
+}
+
+.spacing-btn {
+  color: #213547;
+  background: #fff;
+  border: 1px solid #646cff;
+}
+
+.spacing-btn:hover {
+  background: rgba(100, 108, 255, 0.1);
+}
+
 .selected-clip-details {
   margin-top: 0.75rem;
   padding: 0.75rem 1rem;
@@ -651,6 +734,11 @@ onBeforeUnmount(() => {
 
   .timeline-info p {
     color: #aaa;
+  }
+
+  .spacing-btn {
+    color: #fff;
+    background: #1a1a1a;
   }
 
   .selected-clip-details {

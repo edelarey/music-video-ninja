@@ -24,9 +24,12 @@
         </div>
         <div class="summary-item">
           <span class="label">Timeline Coverage:</span>
-          <span class="value">{{ formatDuration(store.totalClipsDuration) }}</span>
+          <span class="value">{{ formatDuration(store.timelineSpan) }} / {{ formatDuration(store.mp3Duration) }}</span>
         </div>
       </div>
+      <p v-if="store.spacingNeedsCorrection" class="coverage-note">
+        Gaps or overlaps will be closed when you render. Stretched clips keep their length as close as possible; empty space is filled by growing into it. Click <strong>Correct spacing</strong> to preview that on the waveform.
+      </p>
     </div>
 
     <button
@@ -68,35 +71,16 @@ const handleRender = async () => {
     renderStatus.value = 'Loading FFmpeg...'
     await ffmpegService.load()
 
-    // --- Robust Clip Adjustment Logic ---
-    // 1. Sort clips to ensure correct order
-    const sortedClips = [...store.clipsWithSource].sort((a, b) => a.start - b.start)
-
-    // 2. Calculate total duration of user-defined clip segments
-    const totalUserDuration = sortedClips.reduce((sum, clip) => sum + (clip.end - clip.start), 0)
-
-    // 3. Determine the scaling factor to fit the audio duration
-    const scalingFactor = store.mp3Duration / totalUserDuration
-
-    // 4. Create a new, perfectly contiguous timeline
-    let currentTime = 0
-    const adjustedClips = sortedClips.map(clip => {
-      const originalSegmentDuration = clip.end - clip.start
-      const newSegmentDuration = originalSegmentDuration * scalingFactor
-      
-      const newClip = {
+    // Close gaps/overlaps but keep stretched region lengths. Render 1:1 after that.
+    store.correctClipSpacing()
+    const adjustedClips = [...store.clipsWithSource]
+      .sort((a, b) => a.start - b.start)
+      .map((clip) => ({
         ...clip,
-        start: currentTime,
-        end: currentTime + newSegmentDuration,
         originalStart: clip.start,
         originalEnd: clip.end,
         loopMode: sourceSupportsPingPong(clip.source?.duration) ? clip.loopMode : 'repeat',
-      }
-      
-      currentTime += newSegmentDuration
-      return newClip
-    })
-    // --- End of Adjustment Logic ---
+      }))
 
     // Process video with the perfectly adjusted clips
     const blob = await ffmpegService.processVideo(
@@ -144,8 +128,9 @@ const handleRender = async () => {
 }
 
 const formatDuration = (seconds: number): string => {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
+  const total = Math.max(0, Math.round(Number(seconds) || 0))
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
   return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 </script>
@@ -189,6 +174,13 @@ const formatDuration = (seconds: number): string => {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+}
+
+.coverage-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  color: #666;
 }
 
 .label {
@@ -287,7 +279,8 @@ const formatDuration = (seconds: number): string => {
     color: #fff;
   }
 
-  .label {
+  .label,
+  .coverage-note {
     color: #aaa;
   }
 
