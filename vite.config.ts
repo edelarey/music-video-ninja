@@ -1,4 +1,5 @@
-import { defineConfig, type Plugin, type ViteDevServer } from 'vite'
+import { defineConfig } from 'vitest/config'
+import type { Plugin, ViteDevServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import fs from 'node:fs'
 import path from 'path'
@@ -106,4 +107,8 @@ export default defineConfig({
     exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util', '@ffmpeg/core-mt'],
   },
   assetsInclude: ['**/*.wasm'],
+  test: {
+    environment: 'node',
+    include: ['src/**/*.test.ts'],
+  },
 })

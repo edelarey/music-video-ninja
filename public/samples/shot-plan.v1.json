@@ -1,0 +1,209 @@
+{
+  "version": 1,
+  "song": "River at 120",
+  "audio": {
+    "file": "river.mp3",
+    "duration": 32,
+    "tempo_bpm": 120,
+    "time_signature": [
+      4,
+      4
+    ],
+    "first_downbeat": 0,
+    "fps": 24,
+    "beats": [
+      0,
+      0.5,
+      1,
+      1.5,
+      2,
+      2.5,
+      3,
+      3.5,
+      4,
+      4.5,
+      5,
+      5.5,
+      6,
+      6.5,
+      7,
+      7.5,
+      8,
+      8.5,
+      9,
+      9.5,
+      10,
+      10.5,
+      11,
+      11.5,
+      12,
+      12.5,
+      13,
+      13.5,
+      14,
+      14.5,
+      15,
+      15.5,
+      16,
+      16.5,
+      17,
+      17.5,
+      18,
+      18.5,
+      19,
+      19.5,
+      20,
+      20.5,
+      21,
+      21.5,
+      22,
+      22.5,
+      23,
+      23.5,
+      24,
+      24.5,
+      25,
+      25.5,
+      26,
+      26.5,
+      27,
+      27.5,
+      28,
+      28.5,
+      29,
+      29.5,
+      30,
+      30.5,
+      31,
+      31.5
+    ],
+    "downbeats": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30
+    ],
+    "sections": [
+      {
+        "id": "verse_1",
+        "start": 0,
+        "end": 16,
+        "label": "verse",
+        "energy": "low",
+        "lyric_in": "moon on the water"
+      },
+      {
+        "id": "chorus_1",
+        "start": 16,
+        "end": 32,
+        "label": "chorus",
+        "energy": "high",
+        "lyric_in": "the chorus lifts"
+      }
+    ],
+    "lyrics": [
+      {
+        "start": 4,
+        "end": 8,
+        "text": "wide river, moonlight",
+        "section_id": "verse_1"
+      },
+      {
+        "start": 20,
+        "end": 24,
+        "text": "keep walking the bank",
+        "section_id": "chorus_1"
+      }
+    ]
+  },
+  "director_lock": {
+    "status": "unlocked",
+    "locked_at": null,
+    "styles_by_section": {
+      "verse_1": "Moon Jade",
+      "chorus_1": "River Glass"
+    },
+    "seeds": [
+      {
+        "section_id": "verse_1",
+        "still": "seeds/verse_1_a.png",
+        "note": "wide, figure at the river, moonlight is the subject"
+      },
+      {
+        "section_id": "chorus_1",
+        "still": "seeds/chorus_1_a.png",
+        "note": "closer, same river, the light breaks"
+      }
+    ]
+  },
+  "shots": [
+    {
+      "id": "shot_01",
+      "start": 0,
+      "end": 8,
+      "bars": 4,
+      "section_id": "verse_1",
+      "paint_style": "Moon Jade",
+      "continuity": "new",
+      "chain_from": null,
+      "transition_in": "cut",
+      "start_frame": "seeds/verse_1_a.png",
+      "last_frame": null,
+      "motion": "slow push in, figure walks toward the river"
+    },
+    {
+      "id": "shot_02",
+      "start": 8,
+      "end": 16,
+      "bars": 4,
+      "section_id": "verse_1",
+      "paint_style": "Moon Jade",
+      "continuity": "chain",
+      "chain_from": "shot_01",
+      "transition_in": "cut",
+      "start_frame": null,
+      "last_frame": null,
+      "motion": "continue the walk, camera drifts left"
+    },
+    {
+      "id": "shot_03",
+      "start": 16,
+      "end": 24,
+      "bars": 4,
+      "section_id": "chorus_1",
+      "paint_style": "River Glass",
+      "continuity": "reanchor",
+      "chain_from": null,
+      "transition_in": "xfade",
+      "start_frame": "seeds/chorus_1_a.png",
+      "last_frame": null,
+      "motion": "faster push, the light breaks across the water"
+    },
+    {
+      "id": "shot_04",
+      "start": 24,
+      "end": 32,
+      "bars": 4,
+      "section_id": "chorus_1",
+      "paint_style": "River Glass",
+      "continuity": "chain",
+      "chain_from": "shot_03",
+      "transition_in": "cut",
+      "start_frame": null,
+      "last_frame": null,
+      "motion": "hold the walk as the chorus settles"
+    }
+  ]
+}

@@ -8,6 +8,9 @@
         <p v-else-if="!store.canRender && !store.hasClips">
           <span class="icon">ℹ️</span> Add video clips to continue
         </p>
+        <p v-else-if="!store.canRender && !store.hasAssignedClips">
+          <span class="icon">ℹ️</span> Assign a video clip to at least one region
+        </p>
         <p v-else-if="store.canRender">
           <span class="icon">✅</span> Ready to render
         </p>
@@ -27,7 +30,13 @@
           <span class="value">{{ formatDuration(store.timelineSpan) }} / {{ formatDuration(store.mp3Duration) }}</span>
         </div>
       </div>
-      <p v-if="store.spacingNeedsCorrection" class="coverage-note">
+      <p v-if="store.holdCount > 0" class="coverage-note">
+        {{ store.holdCount }} region{{ store.holdCount === 1 ? '' : 's' }} will hold the last frame instead of looping. Turn hold off to loop-fill the way the editor usually does.
+      </p>
+      <p v-if="store.shotPlan" class="coverage-note">
+        Shot-plan regions stay where they are. Empty stretches render black, and a join marked crossfade dissolves without moving the cut. Clips still loop to fill unless hold is on.
+      </p>
+      <p v-else-if="store.spacingNeedsCorrection" class="coverage-note">
         Gaps or overlaps will be closed when you render. Stretched clips keep their length as close as possible; empty space is filled by growing into it. Click <strong>Correct spacing</strong> to preview that on the waveform.
       </p>
     </div>
@@ -56,6 +65,7 @@
 import { ref } from 'vue'
 import { useEditorStore, sourceSupportsPingPong } from '../stores/editor'
 import { ffmpegService } from '@/services/ffmpegService.js'
+import { clipNeedsFrameAccurateRender, trimmedSeconds } from '../services/frameGrid'
 
 const store = useEditorStore()
 const renderStatus = ref('Preparing...')
@@ -71,16 +81,25 @@ const handleRender = async () => {
     renderStatus.value = 'Loading FFmpeg...'
     await ffmpegService.load()
 
-    // Close gaps/overlaps but keep stretched region lengths. Render 1:1 after that.
-    store.correctClipSpacing()
+    // Close gaps/overlaps but keep stretched region lengths. A shot plan keeps its own cuts.
+    if (!store.shotPlan) store.correctClipSpacing()
     const adjustedClips = [...store.clipsWithSource]
       .sort((a, b) => a.start - b.start)
-      .map((clip) => ({
-        ...clip,
-        originalStart: clip.start,
-        originalEnd: clip.end,
-        loopMode: sourceSupportsPingPong(clip.source?.duration) ? clip.loopMode : 'repeat',
-      }))
+      .map((clip) => {
+        const playable = clip.source
+          ? trimmedSeconds(clip.source.duration, clip.sourceIn, clip.sourceOut)
+          : undefined
+        return {
+          ...clip,
+          originalStart: clip.start,
+          originalEnd: clip.end,
+          loopMode: clip.loopMode === 'off'
+            ? 'off'
+            : (sourceSupportsPingPong(playable) ? clip.loopMode : 'repeat'),
+        }
+      })
+    const frameAccurate = Boolean(store.shotPlan)
+      || adjustedClips.some((clip) => clip.source && clipNeedsFrameAccurateRender(clip))
 
     // Process video with the perfectly adjusted clips
     const blob = await ffmpegService.processVideo(
@@ -95,7 +114,8 @@ const handleRender = async () => {
       (status: string) => {
         renderStatus.value = status
         console.log(`[Render Status] ${status}`)
-      }
+      },
+      { fps: store.fps, frameAccurate }
     )
 
     // Download the result
