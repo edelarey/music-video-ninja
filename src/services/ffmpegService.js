@@ -1,5 +1,6 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg'
 import { toBlobURL } from '@ffmpeg/util'
+import { buildTimelinePieces, centeredFadeSpans } from './frameGrid.ts'
 
 const H264_ENCODE = ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23']
 // Keep in sync with PING_PONG_MAX_SOURCE_SECONDS in the editor store
@@ -86,6 +87,19 @@ class FFmpegService {
       try {
         const message = event?.message
         if (typeof message !== 'string') return
+        if (this._captureFrames && message.startsWith('frame=')) {
+          const frameMatch = /frame=\s*(\d+)/.exec(message)
+          if (frameMatch) {
+            this._encodedFrames = Math.max(this._encodedFrames || 0, Number(frameMatch[1]))
+          }
+        }
+        if (this._captureSize && message.includes('Video:')) {
+          const sizeMatch = /(\d{2,5})x(\d{2,5})/.exec(message)
+          if (sizeMatch) {
+            this._seenWidth = Number(sizeMatch[1])
+            this._seenHeight = Number(sizeMatch[2])
+          }
+        }
         if (!message.startsWith('frame=')) {
           console.log('[FFmpeg Log]', message)
         }
@@ -171,8 +185,14 @@ class FFmpegService {
     clips,
     mp3Duration,
     onProgress,
-    onStatusUpdate
+    onStatusUpdate,
+    options
   ) {
+    // Shot-plan placement, source trim, hold-instead-of-loop, and crossfades.
+    // The default auto-loop hard-concat path below is unchanged.
+    if (options?.frameAccurate) {
+      return this.processVideoOnGrid(mp3File, clips, mp3Duration, onProgress, onStatusUpdate, options)
+    }
     this._onProgress = onProgress // Store the UI progress callback
     this._onStatusUpdate = onStatusUpdate // Store the status text callback
     this._mp3Duration = mp3Duration // Store the mp3 duration
@@ -343,6 +363,339 @@ class FFmpegService {
       this.destroyInstance()
       throw error
     } finally {
+      this._mp3Duration = 0
+      this._onProgress = null
+      if (this.loaded) {
+        if (onStatusUpdate) onStatusUpdate('Cleaning up virtual files...')
+        await this.deleteFiles([...filesToClean])
+        if (onStatusUpdate) onStatusUpdate('Cleanup complete.')
+      }
+    }
+  }
+
+  /**
+   * Opt-in render: frame-accurate cuts, source in/out, hold instead of loop,
+   * and a centered crossfade where a shot asked for one. Not used by the
+   * default auto-loop export.
+   */
+  async processVideoOnGrid(mp3File, clips, mp3Duration, onProgress, onStatusUpdate, options = {}) {
+    this._onProgress = onProgress
+    this._onStatusUpdate = onStatusUpdate
+    this._mp3Duration = mp3Duration
+    const fps = Number(options.fps) > 0 ? Number(options.fps) : 24
+    const timescale = ['-video_track_timescale', String(Math.round(fps * 1000))]
+    const filesToClean = new Set(['audio.mp3', 'filelist.txt', 'stitched.mp4', 'final_output.mp4', 'black.raw', 'black_one.mp4'])
+
+    const execCounted = async (args) => {
+      this._encodedFrames = 0
+      this._captureFrames = true
+      try {
+        await this.ffmpeg.exec(args)
+        return this._encodedFrames || 0
+      } finally {
+        this._captureFrames = false
+      }
+    }
+
+    const track = (name) => {
+      if (name) filesToClean.add(name)
+      return name
+    }
+
+    const writeText = async (name, text) => {
+      track(name)
+      await this.ffmpeg.writeFile(name, new TextEncoder().encode(text))
+    }
+
+    const concatCopy = async (names, out, frames) => {
+      const listName = track(`${out}.txt`)
+      await writeText(listName, names.map((name) => `file '${name}'\n`).join(''))
+      const args = ['-f', 'concat', '-safe', '0', '-i', listName, '-an']
+      if (frames > 0) args.push('-frames:v', String(frames))
+      args.push('-c', 'copy', out)
+      await this.ffmpeg.exec(args)
+      track(out)
+    }
+
+    const encodeRange = async (file, start, end, out) => {
+      const count = Math.max(1, end - start)
+      track(out)
+      await execCounted([
+        ...inputThreadArgs(),
+        '-i', file,
+        '-vf', `trim=start_frame=${start}:end_frame=${end},setpts=PTS-STARTPTS,format=yuv420p`,
+        '-frames:v', String(count),
+        '-an',
+        '-r', String(fps),
+        ...H264_ENCODE,
+        ...outputThreadArgs(),
+        ...timescale,
+        out,
+      ])
+    }
+
+    try {
+      if (!this.ffmpeg || !this.loaded) throw new Error('FFmpeg not loaded')
+      const usable = (clips || []).filter((clip) => clip && clip.source && clip.source.file)
+      if (usable.length === 0) throw new Error('No valid video clips to stitch')
+
+      const totalFrames = Math.max(1, Math.round(Number(mp3Duration) * fps))
+      const pieces = buildTimelinePieces(usable.map((clip) => ({
+        start: Number(clip.start) || 0,
+        end: Number(clip.end) || 0,
+        sourceIn: Number(clip.sourceIn) || 0,
+        sourceOut: clip.sourceOut == null ? null : Number(clip.sourceOut),
+        sourceDuration: Number(clip.source.duration) || 0,
+        loopMode: clip.loopMode === 'off' || clip.loopMode === 'ping-pong' ? clip.loopMode : 'repeat',
+        transitionIn: clip.transitionIn === 'xfade' ? 'xfade' : 'cut',
+      })), totalFrames, fps)
+
+      const sized = usable.find((clip) => Number(clip.source.width) >= 2 && Number(clip.source.height) >= 2)
+      const even = (value, fallback) => {
+        const n = Math.round(Number(value))
+        if (!Number.isFinite(n) || n < 2) return fallback
+        return n - (n % 2)
+      }
+      const targetW = even(sized?.source?.width, 1280)
+      const targetH = even(sized?.source?.height, 720)
+      const conform = `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=black,fps=${fps},format=yuv420p`
+
+      if (onStatusUpdate) onStatusUpdate('Loading audio file...')
+      await this.ffmpeg.writeFile('audio.mp3', new Uint8Array(await mp3File.arrayBuffer()))
+
+      if (onStatusUpdate) onStatusUpdate('Processing video clips...')
+      const cache = new Map()
+      for (let i = 0; i < usable.length; i++) {
+        const clip = usable[i]
+        const sourceId = clip.sourceId || `src-${i}`
+        if (cache.has(sourceId)) continue
+        const sourceName = track(`grid_in_${cache.size}.mp4`)
+        const processedName = track(`grid_src_${cache.size}.mp4`)
+        await this.ffmpeg.writeFile(sourceName, new Uint8Array(await clip.source.file.arrayBuffer()))
+        if (onStatusUpdate) onStatusUpdate(`Pre-processing ${clipLabel(clip, i)}...`)
+        const frames = await execCounted([
+          ...inputThreadArgs(),
+          '-i', sourceName,
+          '-an',
+          '-vf', conform,
+          ...H264_ENCODE,
+          ...outputThreadArgs(),
+          ...timescale,
+          processedName,
+        ])
+        await this.deleteFile(sourceName)
+        cache.set(sourceId, {
+          name: processedName,
+          frames: frames > 0 ? frames : Math.max(1, Math.round((Number(clip.source.duration) || 0) * fps)),
+        })
+      }
+
+      let blackReady = false
+      const ensureBlack = async () => {
+        if (blackReady) return
+        const raw = new Uint8Array(targetW * targetH * 3)
+        await this.ffmpeg.writeFile('black.raw', raw)
+        await execCounted([
+          '-f', 'rawvideo',
+          '-pix_fmt', 'rgb24',
+          '-s', `${targetW}x${targetH}`,
+          '-r', String(fps),
+          '-i', 'black.raw',
+          '-frames:v', '1',
+          '-vf', 'format=yuv420p',
+          '-an',
+          ...H264_ENCODE,
+          ...outputThreadArgs(),
+          ...timescale,
+          'black_one.mp4',
+        ])
+        await this.deleteFile('black.raw')
+        blackReady = true
+      }
+
+      const repeatFrame = async (file, frameIndex, count, out) => {
+        const one = track(`${out}_one.mp4`)
+        await encodeRange(file, frameIndex, frameIndex + 1, one)
+        if (count <= 1) {
+          await concatCopy([one], out, 1)
+          return
+        }
+        await concatCopy(new Array(count).fill(one), out, count)
+      }
+
+      const segmentNames = []
+      for (let i = 0; i < pieces.length; i++) {
+        const piece = pieces[i]
+        if (!piece || piece.frames <= 0) continue
+        const outName = track(`grid_seg_${i}.mp4`)
+        segmentNames.push(outName)
+        if (piece.kind === 'gap') {
+          if (onStatusUpdate) onStatusUpdate('Filling a gap...')
+          await ensureBlack()
+          await concatCopy(new Array(piece.frames).fill('black_one.mp4'), outName, piece.frames)
+          continue
+        }
+
+        const clip = usable[piece.clipIndex]
+        const cached = cache.get(clip?.sourceId || `src-${piece.clipIndex}`)
+        const frames = piece.frames
+        if (!clip || !cached) {
+          await ensureBlack()
+          await concatCopy(new Array(frames).fill('black_one.mp4'), outName, frames)
+          continue
+        }
+        const inFrame = Math.max(0, Math.min(piece.inFrame, Math.max(0, cached.frames - 1)))
+        const available = Math.max(0, Math.min(piece.availableFrames, cached.frames - inFrame))
+        try {
+          if (available <= 0) {
+            await ensureBlack()
+            await concatCopy(new Array(frames).fill('black_one.mp4'), outName, frames)
+            continue
+          }
+          const needsLoop = piece.loopMode !== 'off' && available < frames
+          if (!needsLoop) {
+            const useFrames = Math.min(available, frames)
+            const hold = frames - useFrames
+            if (hold <= 0) {
+              await encodeRange(cached.name, inFrame, inFrame + useFrames, outName)
+            } else {
+              if (onStatusUpdate) onStatusUpdate(`Holding the last frame of ${clipLabel(clip, piece.clipIndex)}...`)
+              const body = track(`${outName}_body.mp4`)
+              await encodeRange(cached.name, inFrame, inFrame + useFrames, body)
+              const held = track(`${outName}_hold.mp4`)
+              await repeatFrame(body, useFrames - 1, hold, held)
+              await concatCopy([body, held], outName, frames)
+            }
+            continue
+          }
+
+          if (onStatusUpdate) onStatusUpdate(`Looping ${clipLabel(clip, piece.clipIndex)}...`)
+          const unit = track(`${outName}_unit.mp4`)
+          await encodeRange(cached.name, inFrame, inFrame + available, unit)
+          let reversed = null
+          const usePingPong = piece.loopMode === 'ping-pong' && (available / fps) < PING_PONG_MAX_SOURCE_SECONDS
+          if (usePingPong) {
+            reversed = track(`${outName}_rev.mp4`)
+            if (onStatusUpdate) onStatusUpdate(`Creating reverse loop for ${clipLabel(clip, piece.clipIndex)}...`)
+            try {
+              await execCounted([
+                ...inputThreadArgs(),
+                '-i', unit,
+                '-vf', 'reverse',
+                '-an',
+                ...H264_ENCODE,
+                ...outputThreadArgs(),
+                ...timescale,
+                reversed,
+              ])
+            } catch (error) {
+              throw clipFailureError(clip, piece.clipIndex, error, 'reverse')
+            }
+          }
+          const steps = Math.max(1, Math.ceil(frames / available))
+          const names = []
+          for (let step = 0; step < steps; step++) {
+            names.push(reversed && step % 2 === 1 ? reversed : unit)
+          }
+          await concatCopy(names, outName, frames)
+        } catch (error) {
+          if (error?.message?.includes('Turn off Ping-Pong Loop') || error?.message?.startsWith('Failed processing') || error?.message?.startsWith('Ran out of memory processing')) {
+            throw error
+          }
+          throw clipFailureError(clip, piece.clipIndex ?? i, error, 'process')
+        }
+      }
+
+      await this.deleteFiles([...cache.values()].map((entry) => entry.name))
+
+      if (onStatusUpdate) onStatusUpdate('Stitching clips together...')
+      const stitch = []
+      let current = { file: segmentNames[0], frames: pieces[0]?.frames || 0 }
+      for (let i = 1; i < segmentNames.length; i++) {
+        const nextFrames = pieces[i]?.frames || 0
+        const plan = centeredFadeSpans(current.frames, nextFrames, pieces[i]?.fadeInFrames || 0)
+        if (!plan) {
+          stitch.push(current.file)
+          current = { file: segmentNames[i], frames: nextFrames }
+          continue
+        }
+        if (onStatusUpdate) onStatusUpdate('Crossfading a section join...')
+        const id = `grid_fade_${i}`
+        const prefix = track(`${id}_pre.mp4`)
+        await encodeRange(current.file, 0, plan.prefix, prefix)
+        const tail = track(`${id}_tail.mp4`)
+        await encodeRange(current.file, current.frames - plan.half, current.frames, tail)
+        const tailHold = track(`${id}_thold.mp4`)
+        await repeatFrame(tail, plan.half - 1, plan.half, tailHold)
+        const left = track(`${id}_left.mp4`)
+        await concatCopy([tail, tailHold], left, plan.fade)
+
+        const head = track(`${id}_head.mp4`)
+        await encodeRange(segmentNames[i], 0, plan.half, head)
+        const headHold = track(`${id}_hhold.mp4`)
+        await repeatFrame(head, 0, plan.half, headHold)
+        const right = track(`${id}_right.mp4`)
+        await concatCopy([headHold, head], right, plan.fade)
+
+        const faded = track(`${id}_xf.mp4`)
+        const duration = (plan.fade / fps).toFixed(5)
+        await execCounted([
+          ...inputThreadArgs(),
+          '-i', left,
+          '-i', right,
+          '-filter_complex', `xfade=transition=fade:duration=${duration}:offset=0`,
+          '-frames:v', String(plan.fade),
+          '-an',
+          '-r', String(fps),
+          ...H264_ENCODE,
+          ...outputThreadArgs(),
+          ...timescale,
+          faded,
+        ])
+        const suffix = track(`${id}_suf.mp4`)
+        await encodeRange(segmentNames[i], plan.half, nextFrames, suffix)
+        stitch.push(prefix, faded)
+        current = { file: suffix, frames: plan.suffix }
+      }
+      if (current?.file) stitch.push(current.file)
+
+      const produced = stitch.filter(Boolean)
+      if (produced.length === 0) throw new Error('No valid video clips to stitch')
+      if (produced.length === 1) {
+        await this.ffmpeg.exec(['-i', produced[0], '-c', 'copy', 'stitched.mp4'])
+      } else {
+        await writeText('filelist.txt', produced.map((name) => `file '${name}'\n`).join(''))
+        await this.ffmpeg.exec([
+          '-f', 'concat', '-safe', '0', '-i', 'filelist.txt', '-c', 'copy', 'stitched.mp4',
+        ])
+      }
+      await this.deleteFiles(produced)
+
+      if (onStatusUpdate) onStatusUpdate('Adding audio track...')
+      await this.ffmpeg.exec([
+        '-i', 'stitched.mp4',
+        '-i', 'audio.mp3',
+        '-map', '0:v:0',
+        '-map', '1:a:0',
+        '-c:v', 'copy',
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-shortest',
+        '-movflags', '+faststart',
+        'final_output.mp4',
+      ])
+      await this.deleteFiles(['stitched.mp4', 'audio.mp3', 'filelist.txt'])
+
+      if (onStatusUpdate) onStatusUpdate('Finalizing...')
+      const data = await this.ffmpeg.readFile('final_output.mp4')
+      if (onStatusUpdate) onStatusUpdate('Complete!')
+      return new Blob([data.buffer], { type: 'video/mp4' })
+    } catch (error) {
+      console.error('FFmpeg processing error:', error)
+      this.destroyInstance()
+      throw error
+    } finally {
+      this._captureFrames = false
       this._mp3Duration = 0
       this._onProgress = null
       if (this.loaded) {

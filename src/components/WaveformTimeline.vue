@@ -55,7 +55,41 @@
         </div>
       </div>
       
-      <div ref="waveformRef" class="waveform"></div>
+      <div class="wave-stack">
+        <div v-if="store.sections.length" class="section-track">
+          <div
+            v-for="section in store.sections"
+            :key="section.id"
+            class="section-block"
+            :class="section.energy || 'mid'"
+            :style="spanStyle(section.start, section.end)"
+            :title="section.label"
+          >
+            <span>{{ section.label }}</span>
+          </div>
+        </div>
+        <div class="wave-layer">
+          <div ref="waveformRef" class="waveform"></div>
+          <div v-if="beatTicks.length" class="beat-grid" aria-hidden="true">
+            <span
+              v-for="tick in beatTicks"
+              :key="tick.key"
+              class="beat-tick"
+              :class="{ downbeat: tick.downbeat }"
+              :style="{ left: tick.left }"
+            />
+          </div>
+        </div>
+        <div v-if="lyricMarks.length" class="lyric-track">
+          <span
+            v-for="lyric in lyricMarks"
+            :key="lyric.key"
+            class="lyric-mark"
+            :style="{ left: lyric.left }"
+            :title="lyric.text"
+          >{{ lyric.text }}</span>
+        </div>
+      </div>
       
       <div class="timeline-info">
         <p>Duration: {{ formatDuration(store.mp3Duration) }}</p>
@@ -86,15 +120,36 @@
           >
             Fill song with clips
           </button>
+          <div class="snap-control" role="group" aria-label="Snap region edges">
+            <span>Snap</span>
+            <button type="button" :class="{ active: store.snapMode === 'off' }" @click="store.setSnapMode('off')">Off</button>
+            <button type="button" :class="{ active: store.snapMode === 'downbeat' }" @click="store.setSnapMode('downbeat')">Downbeats</button>
+            <button type="button" :class="{ active: store.snapMode === 'beat' }" @click="store.setSnapMode('beat')">Beats</button>
+          </div>
+          <button
+            v-if="store.snapMode !== 'off'"
+            type="button"
+            class="spacing-btn"
+            @click="store.snapAllEdges()"
+          >
+            Snap edges
+          </button>
         </div>
       </div>
 
-      <div v-if="selectedClip?.source" class="selected-clip-details">
+      <p v-if="store.tempoBpm" class="grid-note">
+        {{ store.tempoBpm }} BPM · {{ store.fps }} fps
+        <span v-if="store.beatSource === 'plan'">· from the shot plan</span>
+        <span v-else-if="store.beatSource === 'detected'">· detected in the browser</span>
+        <span v-if="store.snapMode === 'off'">· snapping is off</span>
+      </p>
+
+      <div v-if="selectedClip" class="selected-clip-details">
         <div class="details-header">
           <span class="details-label">Selected clip</span>
-          <span class="filename">{{ selectedClip.source.file.name }}</span>
+          <span class="filename">{{ selectedHeading }}</span>
         </div>
-        <dl class="details-grid">
+        <dl v-if="selectedClip.source" class="details-grid">
           <div class="detail">
             <dt>Length</dt>
             <dd>{{ formatDuration(selectedClip.end - selectedClip.start) }}</dd>
@@ -123,6 +178,53 @@
             Off for sources {{ PING_PONG_MAX_SOURCE_SECONDS }}s+
           </span>
         </div>
+        <p v-if="!selectedClip.source" class="ping-pong-hint">Drag a clip onto this region to assign it.</p>
+        <details class="shot-tools">
+          <summary>Trim, hold, and last frame</summary>
+          <div v-if="selectedClip.source" class="trim-row">
+            <label>
+              Source in
+              <input
+                type="number"
+                min="0"
+                step="0.001"
+                :value="selectedClip.sourceIn.toFixed(3)"
+                @change="(event) => setSourceIn((event.target as HTMLInputElement).value)"
+              >
+            </label>
+            <label>
+              Source out
+              <input
+                type="number"
+                min="0"
+                step="0.001"
+                :placeholder="selectedClip.source.duration.toFixed(3)"
+                :value="selectedClip.sourceOut == null ? '' : selectedClip.sourceOut.toFixed(3)"
+                @change="(event) => setSourceOut((event.target as HTMLInputElement).value)"
+              >
+            </label>
+          </div>
+          <label class="checkbox-label">
+            <input
+              type="checkbox"
+              :checked="selectedClip.loopMode === 'off'"
+              @change="(event) => setHold((event.target as HTMLInputElement).checked)"
+            >
+            <span>Hold the last frame instead of looping</span>
+          </label>
+          <p v-if="selectedHold > 0" class="hold-warn">
+            This region is longer than the trimmed source. It will hold the last frame. Turn hold off to loop-fill it, shorten the region, or generate a continuation.
+          </p>
+          <p v-if="selectedClip.motion" class="ping-pong-hint">{{ selectedClip.motion }}</p>
+          <button
+            v-if="selectedClip.source"
+            type="button"
+            class="spacing-btn"
+            @click="exportSelectedFrame"
+          >
+            Export last frame
+          </button>
+        </details>
       </div>
     </div>
   </div>
@@ -132,7 +234,10 @@
 import { ref, onMounted, watch, onBeforeUnmount, computed } from 'vue'
 import WaveSurfer from 'wavesurfer.js'
 import RegionsPlugin from 'wavesurfer.js/dist/plugins/regions.js'
-import { useEditorStore, sourceSupportsPingPong, PING_PONG_MAX_SOURCE_SECONDS } from '../stores/editor'
+import { useEditorStore, sourceSupportsPingPong, PING_PONG_MAX_SOURCE_SECONDS, colorForIndex } from '../stores/editor'
+import { lastFrameTime, trimmedSeconds } from '../services/frameGrid'
+import { captureVideoFrame, downloadBlob } from '../services/frameExport'
+import { regionLabel, shotPngName } from '../services/shotPlan'
 
 const store = useEditorStore()
 const waveformRef = ref<HTMLDivElement | null>(null)
@@ -144,15 +249,78 @@ const currentTime = ref(0)
 const volume = ref(80)
 const isDragOver = ref(false)
 const selectedRegionId = ref<string | null>(null)
+const snappingIds = new Set<string>()
 
 const selectedClip = computed(() => {
   if (!selectedRegionId.value) return null
   return store.clipsWithSource.find(c => c.id === selectedRegionId.value)
 })
 
-const pingPongAllowed = computed(() =>
-  sourceSupportsPingPong(selectedClip.value?.source?.duration)
-)
+const pingPongAllowed = computed(() => {
+  const source = selectedClip.value?.source
+  if (!source) return false
+  const clip = selectedClip.value
+  if (!clip) return false
+  return sourceSupportsPingPong(trimmedSeconds(source.duration, clip.sourceIn, clip.sourceOut))
+})
+
+const selectedHeading = computed(() => {
+  const clip = selectedClip.value
+  if (!clip) return ''
+  if (clip.shotId && clip.source) return `${clip.shotId} · ${clip.source.file.name}`
+  if (clip.shotId) return clip.shotId
+  return clip.source?.file.name || 'Clip'
+})
+
+const selectedHold = computed(() => {
+  const clip = selectedClip.value
+  if (!clip) return 0
+  return store.clipHoldSeconds(clip)
+})
+
+const beatTicks = computed(() => {
+  const duration = store.mp3Duration
+  if (!(duration > 0)) return []
+  const marks = new Map<string, { time: number; downbeat: boolean }>()
+  for (const time of store.beats) {
+    if (time < -0.001 || time > duration + 0.001) continue
+    marks.set(time.toFixed(4), { time, downbeat: false })
+  }
+  for (const time of store.downbeats) {
+    if (time < -0.001 || time > duration + 0.001) continue
+    marks.set(time.toFixed(4), { time, downbeat: true })
+  }
+  return [...marks.values()]
+    .sort((a, b) => a.time - b.time)
+    .map((tick) => ({
+      key: tick.time.toFixed(4),
+      downbeat: tick.downbeat,
+      left: `${(tick.time / duration) * 100}%`,
+    }))
+})
+
+const lyricMarks = computed(() => {
+  const duration = store.mp3Duration
+  if (!(duration > 0)) return []
+  return store.lyrics
+    .filter((lyric) => lyric.start >= -0.001 && lyric.start <= duration + 0.001)
+    .map((lyric, index) => ({
+      key: `${lyric.start}-${index}`,
+      text: lyric.text,
+      left: `${(Math.max(0, lyric.start) / duration) * 100}%`,
+    }))
+})
+
+const spanStyle = (start: number, end: number) => {
+  const duration = store.mp3Duration
+  if (!(duration > 0)) return { display: 'none' }
+  const left = Math.max(0, Math.min(1, start / duration))
+  const right = Math.max(left, Math.min(1, end / duration))
+  return {
+    left: `${left * 100}%`,
+    width: `${Math.max(0.4, (right - left) * 100)}%`,
+  }
+}
 
 const updateLoopMode = (isPingPong: boolean) => {
   if (!selectedRegionId.value) return
@@ -163,10 +331,49 @@ const updateLoopMode = (isPingPong: boolean) => {
 }
 
 watch(selectedClip, (clip) => {
-  if (clip?.loopMode === 'ping-pong' && !sourceSupportsPingPong(clip.source?.duration)) {
+  if (!clip?.source) return
+  const available = trimmedSeconds(clip.source.duration, clip.sourceIn, clip.sourceOut)
+  if (clip.loopMode === 'ping-pong' && !sourceSupportsPingPong(available)) {
     store.updateClip(clip.id, { loopMode: 'repeat' })
   }
 })
+
+const setHold = (hold: boolean) => {
+  if (!selectedRegionId.value) return
+  store.updateClip(selectedRegionId.value, { loopMode: hold ? 'off' : 'repeat' })
+}
+
+const setSourceIn = (value: string) => {
+  if (!selectedRegionId.value) return
+  const next = Number(value)
+  if (!Number.isFinite(next)) return
+  store.updateClip(selectedRegionId.value, { sourceIn: next })
+}
+
+const setSourceOut = (value: string) => {
+  if (!selectedRegionId.value) return
+  if (!value.trim()) {
+    store.updateClip(selectedRegionId.value, { sourceOut: null })
+    return
+  }
+  const next = Number(value)
+  if (!Number.isFinite(next)) return
+  store.updateClip(selectedRegionId.value, { sourceOut: next })
+}
+
+const exportSelectedFrame = async () => {
+  const clip = selectedClip.value
+  if (!clip?.source) return
+  const index = store.clips.findIndex((item) => item.id === clip.id)
+  const time = lastFrameTime(clip.source.duration, clip.sourceIn, clip.sourceOut, store.fps)
+  try {
+    const blob = await captureVideoFrame(clip.source.file, time)
+    downloadBlob(blob, shotPngName(clip.shotId, Math.max(0, index)))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Could not export that frame.'
+    alert(message)
+  }
+}
 
 const initWavesurfer = () => {
   if (!waveformRef.value || !store.mp3File) return
@@ -191,7 +398,7 @@ const initWavesurfer = () => {
   wavesurfer.on('ready', () => {
     URL.revokeObjectURL(url)
     const decoded = wavesurfer?.getDuration()
-    if (store.mp3File && Number.isFinite(decoded) && decoded > 0) {
+    if (store.mp3File && typeof decoded === 'number' && Number.isFinite(decoded) && decoded > 0) {
       store.setMP3(store.mp3File, decoded)
     }
     updateRegions()
@@ -218,7 +425,19 @@ const initWavesurfer = () => {
   // Handle region updates
   if (regionsPlugin) {
     regionsPlugin.on('region-updated', (region) => {
-      store.updateClipPosition(region.id, region.start, region.end)
+      if (store.snapMode === 'off') {
+        store.updateClipPosition(region.id, region.start, region.end)
+        return
+      }
+      if (snappingIds.has(region.id)) return
+      const snapped = store.snapClipRange(region.start, region.end)
+      const moved = Math.abs(snapped.start - region.start) > 1e-4 || Math.abs(snapped.end - region.end) > 1e-4
+      if (moved) {
+        snappingIds.add(region.id)
+        region.setOptions({ start: snapped.start, end: snapped.end })
+        snappingIds.delete(region.id)
+      }
+      store.updateClipPosition(region.id, snapped.start, snapped.end)
     })
 
     regionsPlugin.on('region-removed', (region) => {
@@ -280,18 +499,28 @@ const updateRegions = () => {
   regionsPlugin.clearRegions()
 
   // Add regions for each clip
-  store.clipsWithSource.forEach(clip => {
-    if (clip.source) {
-      regionsPlugin?.addRegion({
-        id: clip.id,
-        start: clip.start,
-        end: clip.end,
-        color: clip.source.color + '40',
-        drag: true,
-        resize: true,
-        content: clip.source.file.name,
-      })
-    }
+  store.clipsWithSource.forEach((clip, index) => {
+    const hold = store.clipHoldSeconds(clip) > 0
+    const content = clip.shotId || clip.loopMode === 'off' || !clip.source
+      ? regionLabel({
+          shotId: clip.shotId,
+          paintStyle: clip.paintStyle,
+          continuity: clip.continuity,
+          transitionIn: clip.transitionIn,
+          fileName: clip.source?.file.name,
+          hold,
+          unassigned: !clip.source,
+        })
+      : clip.source.file.name
+    regionsPlugin?.addRegion({
+      id: clip.id,
+      start: clip.start,
+      end: clip.end,
+      color: (clip.source?.color || colorForIndex(index)) + '40',
+      drag: true,
+      resize: true,
+      content,
+    })
   })
 
   // Re-apply selection style if it exists
@@ -348,6 +577,11 @@ const handleDrop = (event: DragEvent) => {
   const rect = waveformRef.value.getBoundingClientRect()
   const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
   const dropTime = duration * ratio
+  const placeholder = store.clips.find((clip) => !clip.sourceId && dropTime >= clip.start && dropTime < clip.end)
+  if (placeholder) {
+    store.assignSource(placeholder.id, sourceId)
+    return
+  }
   store.addClip(sourceId, dropTime, dropTime + source.duration)
 }
 
@@ -605,6 +839,155 @@ onBeforeUnmount(() => {
   background: rgba(100, 108, 255, 0.1);
 }
 
+.snap-control {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  color: #666;
+}
+
+.snap-control button {
+  padding: 0.3rem 0.55rem;
+  border: 1px solid #ccc;
+  background: #fff;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #213547;
+}
+
+.snap-control button.active {
+  border-color: #646cff;
+  background: rgba(100, 108, 255, 0.15);
+  font-weight: 700;
+}
+
+.grid-note {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  color: #666;
+}
+
+.wave-stack {
+  width: 100%;
+}
+
+.section-track {
+  position: relative;
+  height: 1.4rem;
+  margin-bottom: 0.35rem;
+}
+
+.section-block {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.4rem;
+  padding: 0 0.35rem;
+  color: #213547;
+  background: rgba(100, 108, 255, 0.16);
+  box-sizing: border-box;
+}
+
+.section-block.low {
+  background: rgba(32, 201, 151, 0.28);
+}
+
+.section-block.high {
+  background: rgba(255, 107, 107, 0.28);
+}
+
+.section-block.medium,
+.section-block.mid {
+  background: rgba(252, 196, 25, 0.32);
+}
+
+.wave-layer {
+  position: relative;
+}
+
+.beat-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.beat-tick {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 22%;
+  background: rgba(33, 53, 71, 0.35);
+}
+
+.beat-tick.downbeat {
+  height: 100%;
+  background: rgba(33, 53, 71, 0.5);
+}
+
+.lyric-track {
+  position: relative;
+  min-height: 1.4rem;
+  margin-top: 0.25rem;
+}
+
+.lyric-mark {
+  position: absolute;
+  top: 0;
+  max-width: 8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  color: #535bf2;
+}
+
+.shot-tools {
+  flex: 1 1 100%;
+  margin-top: 0.25rem;
+}
+
+.shot-tools summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #535bf2;
+}
+
+.trim-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 0.6rem 0;
+}
+
+.trim-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.75rem;
+  color: #666;
+}
+
+.trim-row input {
+  width: 7rem;
+  padding: 0.3rem 0.4rem;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.hold-warn {
+  margin: 0.4rem 0;
+  color: #9a3412;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
 .selected-clip-details {
   margin-top: 0.75rem;
   padding: 0.75rem 1rem;
@@ -736,9 +1119,30 @@ onBeforeUnmount(() => {
     color: #aaa;
   }
 
-  .spacing-btn {
+  .spacing-btn,
+  .snap-control button {
     color: #fff;
     background: #1a1a1a;
+  }
+
+  .snap-control,
+  .grid-note,
+  .lyric-mark,
+  .trim-row label {
+    color: #aaa;
+  }
+
+  .section-block {
+    color: #fff;
+  }
+
+  .beat-tick,
+  .beat-tick.downbeat {
+    background: rgba(255, 255, 255, 0.45);
+  }
+
+  .hold-warn {
+    color: #fdba74;
   }
 
   .selected-clip-details {

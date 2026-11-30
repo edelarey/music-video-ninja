@@ -12,6 +12,8 @@
       </div>
     </section>
 
+    <ShotPlanPanel />
+
     <section v-if="store.hasMP3" class="timeline-section">
       <h2>3. Timeline Editor</h2>
       <WaveformTimeline />
@@ -23,7 +25,10 @@
           <li><strong>Drag regions:</strong> Reposition video clips along the timeline.</li>
           <li><strong>Resize regions:</strong> Adjust clip duration by dragging edges.</li>
           <li><strong>Select & Delete:</strong> Click a clip to select it, then press the 'Delete' key to remove it.</li>
-          <li>Video clips loop to fill their assigned timeline section.</li>
+          <li>Video clips loop to fill their assigned timeline section. Ping-pong is still the optional reverse loop.</li>
+          <li><strong>Snap</strong> stays off until you turn it on, or until you import a shot plan (that turns on downbeat snapping). Detect beats draws a grid without moving regions.</li>
+          <li><strong>Trim, hold, and last frame</strong> on a selected region are optional. Hold replaces the loop with a frozen last frame and a warning. Source in/out uses part of a clip. Export last frame saves a PNG named after the shot id.</li>
+          <li>A shot plan can mark a join as a crossfade. Every other join stays a hard cut.</li>
           <li><strong>Correct spacing:</strong> After placing and stretching clips on the music, click this to close gaps and overlaps. Stretched lengths stay as close as possible; empty space is filled by growing into it. Render does the same automatically.</li>
           <li><strong>Fill song with clips:</strong> Tile every uploaded clip along the waveform with no overlaps when you do not want to place them by hand.</li>
           <li>Final video length will match the MP3 duration exactly.</li>
@@ -44,6 +49,7 @@ import MP3Uploader from '../components/MP3Uploader.vue'
 import MP4Uploader from '../components/MP4Uploader.vue'
 import WaveformTimeline from '../components/WaveformTimeline.vue'
 import RenderButton from '../components/RenderButton.vue'
+import ShotPlanPanel from '../components/ShotPlanPanel.vue'
 
 const store = useEditorStore()
 </script>

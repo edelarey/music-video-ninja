@@ -9,8 +9,11 @@ A **100% client-side** Vue 3 video and audio toolkit. Create looped music videos
 - **🎵 MP3 Audio Track**: Upload an MP3 file as your soundtrack.
 - **🎬 Multiple Video Clips**: Add multiple MP4 clips to your project.
 - **🌊 Interactive Timeline**: Visual waveform with drag-and-drop regions for precise clip positioning.
-- **🔄 Automatic Looping**: Video clips automatically loop to fill their assigned timeline section.
+- **🔄 Automatic Looping**: Video clips automatically loop to fill their assigned timeline section. This is still the default. Holding the last frame instead of looping is an optional per-region choice, and it warns you when it is on.
 - **🔇 Audio Control**: Input video audio is muted, using only your MP3 soundtrack.
+- **Optional shot plan**: Import a version 1 JSON plan to build labeled regions from `shots[]`, draw section bands, lyric marks, and a beat/downbeat grid, and snap region edges. Snapping stays off until you turn it on or import a plan (import selects downbeats). In-browser beat detection can draw a grid when you have no plan; it does not move regions or turn snapping on.
+- **Optional trim, last frame, and crossfade**: Source in/out trims a clip. Export last frame saves a PNG named after the shot id, and Download chain map lists which frame feeds the next chained shot. A join renders as a short crossfade only when that shot's `transition_in` is `xfade`. Hard cuts stay the default.
+- **Same default export**: With no shot plan, no trim, no hold, and no crossfade, render is the original auto-loop hard concat. Nothing new is required to load an MP3, drop MP4s, ping-pong, and export.
 
 ### Video Combiner (`/combiner`)
 
@@ -188,6 +191,8 @@ ffmpeg -i stitched.mp4 -i audio.mp3 -map 0:v:0 -map 1:a:0 -c:v copy \
 ```
 
 This architecture ensures stability and performance, even when creating long videos from short, looping clips.
+
+A shot plan, a source in/out trim, hold-instead-of-loop, or an `xfade` join uses a separate frame-counted pass (`round(t × fps)` at the project fps, default 24) so those cuts do not drift. That pass is not used for the default loop-and-hard-cut export.
 
 ### Combiner, Scaler, and HD Upgrade
 

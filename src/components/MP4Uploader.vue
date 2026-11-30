@@ -91,7 +91,7 @@ const loadMP4File = (file: File) => {
   const url = URL.createObjectURL(file)
   
   video.addEventListener('loadedmetadata', () => {
-    store.addVideoSource(file, video.duration)
+    store.addVideoSource(file, video.duration, video.videoWidth, video.videoHeight)
     URL.revokeObjectURL(url)
   })
   
